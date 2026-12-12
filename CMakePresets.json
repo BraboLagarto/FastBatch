@@ -1,0 +1,36 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "vs2026",
+      "displayName": "VS 2026 - x64 + x86 (both)",
+      "generator": "Visual Studio 18 2026",
+      "architecture": { "value": "x64", "strategy": "set" },
+      "binaryDir": "${sourceDir}/build/both",
+      "cacheVariables": { "FB_BUILD_BOTH_ARCHS": "ON" }
+    },
+    {
+      "name": "vs2026-x64",
+      "displayName": "VS 2026 - x64 only",
+      "generator": "Visual Studio 18 2026",
+      "architecture": { "value": "x64", "strategy": "set" },
+      "binaryDir": "${sourceDir}/build/x64",
+      "cacheVariables": { "FB_BUILD_BOTH_ARCHS": "OFF" }
+    },
+    {
+      "name": "vs2026-x86",
+      "displayName": "VS 2026 - x86 only",
+      "generator": "Visual Studio 18 2026",
+      "architecture": { "value": "Win32", "strategy": "set" },
+      "binaryDir": "${sourceDir}/build/x86",
+      "cacheVariables": { "FB_BUILD_BOTH_ARCHS": "OFF" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release",     "configurePreset": "vs2026",     "configuration": "Release" },
+    { "name": "debug",       "configurePreset": "vs2026",     "configuration": "Debug" },
+    { "name": "release-x64", "configurePreset": "vs2026-x64", "configuration": "Release" },
+    { "name": "release-x86", "configurePreset": "vs2026-x86", "configuration": "Release" }
+  ]
+}

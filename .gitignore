@@ -1,0 +1,6 @@
+build/
+bin/
+.vs/
+CMakeUserPresets.json
+*.log
+*.user
