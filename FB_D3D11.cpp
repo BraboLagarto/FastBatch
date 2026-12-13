@@ -3,6 +3,9 @@
 #include <d3d11_4.h>   // pulls in d3d11_1.h .. d3d11_3.h (Device1-4, DeviceContext1-4, ID3D11Multithread)
 #include <dxgi.h>
 #include <cstdio>
+#include <malloc.h>
+#include <new>
+#include <vector>
 
 using namespace fb;
 
@@ -11,7 +14,7 @@ namespace {
 // ID3D11DeviceContext vtable slots (IUnknown 0-2, ID3D11DeviceChild 3-6, ID3D11DeviceContext 7..114, ...Context1 115..133)
 constexpr unsigned S_QI = 0, S_AddRef = 1, S_Release = 2,
     S_VSSetConstantBuffers = 7, S_PSSetShaderResources = 8, S_PSSetShader = 9, S_PSSetSamplers = 10,
-    S_VSSetShader = 11, S_DrawIndexed = 12, S_Draw = 13, S_Map = 14, S_PSSetConstantBuffers = 16,
+    S_VSSetShader = 11, S_DrawIndexed = 12, S_Draw = 13, S_Map = 14, S_Unmap = 15, S_PSSetConstantBuffers = 16,
     S_IASetInputLayout = 17, S_IASetVertexBuffers = 18, S_IASetIndexBuffer = 19,
     S_DrawIndexedInstanced = 20, S_DrawInstanced = 21, S_GSSetConstantBuffers = 22, S_GSSetShader = 23,
     S_IASetPrimitiveTopology = 24, S_VSSetShaderResources = 25, S_VSSetSamplers = 26, S_Begin = 27, S_End = 28,
@@ -49,7 +52,8 @@ constexpr unsigned D_CreateVertexShader = 12, D_CreateDeferredContext = 27, D_Cr
 
 enum : uint32_t { V_VS = 1, V_PS = 2, V_GS = 4, V_HS = 8, V_DS = 16, V_IL = 32, V_BS = 64, V_DSS = 128, V_RS = 256 };
 
-// ---- diagnostics (Diagnostics=1): counting only, never changes what reaches the runtime ----
+// ---- diagnostics (Diagnostics=1): counting only, never changes the data or draws that reach the runtime ----
+// (to compare constant uploads it routes Map(WRITE_DISCARD) through a CPU copy, which moves the real Map to Unmap)
 enum : unsigned {
     // what ended a pending batch
     K_Map, K_CB, K_SRV, K_Sampler, K_Shader, K_IA, K_State, K_Target, K_Resource, K_Draw, K_FrameEnd, K_Other,
@@ -57,6 +61,10 @@ enum : unsigned {
     M_Draw, M_Indexed, M_InstIndex, M_InstRange, M_InstRefused,
     // bind redundancy: calls | identical to what is bound | identical AND ended a pending batch
     B_CB, B_CBSame, B_CBSameBroke, B_SRV, B_SRVSame, B_SRVSameBroke, B_CB1, B_CB1Same, B_CB1SameBroke,
+    // constant-buffer uploads on the immediate context: all | same bytes as the previous upload | same AND a batch was pending
+    U_Map, U_MapSame, U_MapSameBroke, U_Upd, U_UpdSame, U_UpdSameBroke,
+    // UploadOnlyWhenUsed: writes held back | replaced before anything read them | uploaded | of those, unchanged
+    D_Held, D_Replaced, D_Pushed, D_PushedSame,
     kDiagCount
 };
 constexpr unsigned kNoSlot = ~0u;
@@ -164,6 +172,8 @@ struct D3D11Ctx {
     bool     passthrough;              // set when the app QI's a newer/unknown interface (we can't see those calls)
     bool     deferred;                 // D3D11_DEVICE_CONTEXT_DEFERRED: owned by a worker thread, never touched from Present
     bool     mtSeen;                   // someone QI'd ID3D11Multithread: poll GetMultithreadProtected() after each Present
+    struct Uploads* up;                // UploadOnlyWhenUsed state (immediate context only), else nullptr
+    bool     predicated;               // SetPredication is active: the GPU may discard writes, so do not trust shadows
 
     // ---- pointer caches (raw; the context holds the references) ----
     uint32_t valid;
@@ -212,6 +222,10 @@ Pool<D3D11DevCtx, 16>            g_devs;   // a device that dies through another
 // so the Present thread never reads a context that a worker thread is still recording into.
 volatile LONG64 g_dIn, g_dSub, g_dDrop, g_dFl;
 volatile LONG   g_immHooked, g_defHooked, g_poolFull;
+
+// constant-buffer upload filtering (see below)
+volatile LONG g_cbGen = 1;             // bumped when writes we cannot attribute to a buffer may have happened
+volatile LONG g_cbUnsafe = 0;          // set for good once some context can write behind our back
 
 void D3D11Ctx::PublishDiag() {
     if (!g_cfg.d3d11Diag) return;
@@ -501,6 +515,7 @@ void STDMETHODCALLTYPE H_ExecuteCommandList(ID3D11DeviceContext* self, ID3D11Com
     CTX11();
     c->Flush();
     O11(c, S_ExecuteCommandList, ExecuteCommandList, cl, restore);
+    InterlockedIncrement(&g_cbGen);    // the list may have written any buffer
     c->InvalidateAll();
 }
 
@@ -508,6 +523,7 @@ void STDMETHODCALLTYPE H_ClearState(ID3D11DeviceContext* self) {
     CTX11();
     c->Flush();
     reinterpret_cast<void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*)>(c->origVt[S_ClearState])(self);
+    c->predicated = false;             // ClearState also resets predication
     c->InvalidateAll();
 }
 
@@ -527,6 +543,425 @@ void STDMETHODCALLTYPE H_SwapDeviceContextState(ID3D11DeviceContext1* self, ID3D
     c->InvalidateAll();
 }
 
+// ---------------- constant-buffer upload filtering ----------------
+// Each tracked constant buffer carries a CPU shadow (attached as private data, so it dies with the buffer). `last`
+// mirrors what the GPU buffer holds. Map(WRITE_DISCARD) hands the game `pending` instead of driver memory; Unmap
+// compares the two and, with SkipUnchangedConstants=1, performs no upload at all when they are equal. A pending draw
+// batch is then left alone, because the buffer it reads does not change.
+// Only the immediate context is tracked. Anything else that can write the buffer makes the shadow stale.
+// {2F4C7A91-5D0E-4B8A-9E63-1C7B3A55D902}
+const GUID kCbShadowTag = { 0x2f4c7a91, 0x5d0e, 0x4b8a, { 0x9e, 0x63, 0x1c, 0x7b, 0x3a, 0x55, 0xd9, 0x02 } };
+constexpr UINT kMaxShadowBytes = 65536;
+
+struct CbShadow final : IUnknown {
+    volatile LONG refs = 1;
+    UINT     size = 0;
+    LONG     gen = 0;
+    bool     valid = false;            // `last` matches the GPU buffer (if gen is current too)
+    bool     mapped = false;           // the game holds `pending`
+    bool     brokeBatch = false;       // diagnostics: a batch was pending when the game mapped
+    bool     dynamic = false;          // D3D11_USAGE_DYNAMIC: upload with Map, otherwise UpdateSubresource
+    bool     dirty = false;            // `pending` holds a write the GPU buffer has not received yet
+    size_t   dirtyIndex = 0;
+    ID3D11Resource* res = nullptr;     // the owner; referenced only while dirty
+    uint8_t* pending = nullptr;        // 16-byte aligned, like driver memory
+    uint8_t* last = nullptr;
+
+    bool Matches(const void* p) const { return valid && gen == g_cbGen && memcmp(last, p, size) == 0; }
+    void Remember(const void* p) { memcpy(last, p, size); gen = g_cbGen; valid = true; }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** pp) override {
+        if (!pp) return E_POINTER;
+        if (IsEqualIID(riid, __uuidof(IUnknown))) { *pp = static_cast<IUnknown*>(this); AddRef(); return S_OK; }
+        *pp = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&refs); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG n = InterlockedDecrement(&refs);
+        if (!n) { _aligned_free(pending); delete this; }
+        return (ULONG)n;
+    }
+};
+
+// The shadow of `res`, or nullptr. With `create`, attaches one to a constant buffer that has none yet.
+CbShadow* ShadowOf(ID3D11Resource* res, bool create) {
+    if (!res) return nullptr;
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    res->GetType(&dim);
+    if (dim != D3D11_RESOURCE_DIMENSION_BUFFER) return nullptr;
+
+    IUnknown* u = nullptr; UINT bytes = sizeof(u);
+    if (SUCCEEDED(res->GetPrivateData(kCbShadowTag, &bytes, &u)) && u) {
+        u->Release();                  // the buffer keeps its own reference
+        return static_cast<CbShadow*>(u);
+    }
+    if (!create) return nullptr;
+    D3D11_BUFFER_DESC bd;
+    static_cast<ID3D11Buffer*>(res)->GetDesc(&bd);
+    if (bd.BindFlags != D3D11_BIND_CONSTANT_BUFFER || !bd.ByteWidth || bd.ByteWidth > kMaxShadowBytes) return nullptr;
+
+    CbShadow* s = new (std::nothrow) CbShadow();
+    if (!s) return nullptr;
+    s->size = bd.ByteWidth;
+    s->res = res;
+    s->dynamic = bd.Usage == D3D11_USAGE_DYNAMIC;
+    s->pending = static_cast<uint8_t*>(_aligned_malloc(2 * (size_t)bd.ByteWidth, 16));
+    if (!s->pending) { delete s; return nullptr; }
+    memset(s->pending, 0, 2 * (size_t)bd.ByteWidth);
+    s->last = s->pending + bd.ByteWidth;
+    const HRESULT hr = res->SetPrivateDataInterface(kCbShadowTag, s);
+    s->Release();                      // on success the buffer owns it now; on failure this frees it
+    return SUCCEEDED(hr) ? s : nullptr;
+}
+
+inline bool CanTrack(const D3D11Ctx* c) { return !c->passthrough && !c->predicated && !g_cbUnsafe; }
+inline void StopTracking() { InterlockedExchange(&g_cbUnsafe, 1); }
+
+// ---- UploadOnlyWhenUsed ----
+// A whole-buffer write only lands in `pending`. It reaches the GPU when a draw or dispatch has the buffer bound, or
+// when something else is about to read or partly overwrite it. A write replaced before that is never uploaded.
+// A dirty shadow holds a reference on its buffer, so it can still be uploaded after the game releases its own.
+constexpr unsigned kStages = 6, kUseSlots = 14;      // VS HS DS GS PS CS
+constexpr unsigned kCsStage = 5;
+struct Uploads {
+    CbShadow* bound[kStages][kUseSlots] = {};
+    uint16_t  mask[kStages] = {};
+    std::vector<CbShadow*> dirty;
+    void*     next[S_DiscardView1 + 1] = {};        // the hook (or original) each wrapper below forwards to
+    bool      active = true;                        // false: stop holding writes back
+};
+
+inline bool Deferring(const D3D11Ctx* c) { return c->up && c->up->active && CanTrack(c); }
+
+// Takes `s` off the dirty list. The caller releases s->res afterwards.
+void Unlink(D3D11Ctx* c, CbShadow* s) {
+    std::vector<CbShadow*>& d = c->up->dirty;
+    d[s->dirtyIndex] = d.back(); d[s->dirtyIndex]->dirtyIndex = s->dirtyIndex; d.pop_back();
+    s->dirty = false;
+}
+void DropDirty(D3D11Ctx* c, CbShadow* s) {
+    if (!s->dirty) return;
+    ID3D11Resource* r = s->res;
+    Unlink(c, s); r->Release();        // may destroy the buffer and `s`
+}
+void MarkDirty(D3D11Ctx* c, CbShadow* s) {
+    c->Count(D_Held);
+    if (s->dirty) { c->Count(D_Replaced); c->stats.droppedStates++; return; }
+    s->res->AddRef();
+    s->dirty = true; s->dirtyIndex = c->up->dirty.size();
+    c->up->dirty.push_back(s);
+}
+
+// Uploads a held write now.
+void Push(D3D11Ctx* c, CbShadow* s) {
+    if (!s->dirty || s->mapped) return;
+    ID3D11Resource* r = s->res;
+    Unlink(c, s);
+    const bool compare = g_cfg.d3d11SkipCB || g_cfg.d3d11Diag;
+    const bool same = compare && s->Matches(s->pending);
+    c->Count(D_Pushed);
+    if (same) c->Count(D_PushedSame);
+    if (same && g_cfg.d3d11SkipCB) c->stats.droppedStates++;
+    else {
+        c->Flush(S_Map);                                          // pending draws must see the old contents
+        bool ok = true;
+        if (s->dynamic) {
+            D3D11_MAPPED_SUBRESOURCE m = {};
+            ok = SUCCEEDED(O11(c, S_Map, Map, r, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m)) && m.pData;
+            if (ok) { memcpy(m.pData, s->pending, s->size); O11(c, S_Unmap, Unmap, r, 0u); }
+        } else {
+            O11(c, S_UpdateSubresource, UpdateSubresource, r, 0u, nullptr, s->pending, s->size, 0u);
+        }
+        if (ok && compare) s->Remember(s->pending); else s->valid = false;
+    }
+    r->Release();                      // may destroy the buffer and `s`
+}
+
+// Before a draw or dispatch: upload what the stages it uses have bound.
+void PushBound(D3D11Ctx* c, unsigned first, unsigned last) {
+    Uploads* u = c->up;
+    if (!u || u->dirty.empty()) return;
+    for (unsigned st = first; st <= last; ++st) {
+        unsigned bits = u->mask[st];
+        for (unsigned i = 0; bits; ++i, bits >>= 1)
+            if ((bits & 1) && u->bound[st][i]->dirty) Push(c, u->bound[st][i]);
+    }
+}
+
+void PushAll(D3D11Ctx* c) {
+    if (!c->up) return;
+    for (size_t i = c->up->dirty.size(); i-- > 0;) Push(c, c->up->dirty[i]);
+}
+
+// Something else is about to write `res`: upload a held write first, then forget what the buffer holds.
+void Settle(D3D11Ctx* c, ID3D11Resource* res) {
+    if (CbShadow* s = ShadowOf(res, false)) { Push(c, s); s->valid = false; }
+}
+// Something is about to read `res`.
+void Materialize(D3D11Ctx* c, ID3D11Resource* res) {
+    if (c->up) if (CbShadow* s = ShadowOf(res, false)) Push(c, s);
+}
+
+void NoteBinding(Uploads* u, unsigned stage, UINT start, UINT num, ID3D11Buffer* const* pp) {
+    for (UINT i = 0; i < num && start + i < kUseSlots; ++i) {
+        const UINT slot = start + i;
+        CbShadow* s = pp ? ShadowOf(pp[i], true) : nullptr;
+        u->bound[stage][slot] = s;
+        if (s) u->mask[stage] |= (uint16_t)(1u << slot); else u->mask[stage] &= (uint16_t)~(1u << slot);
+    }
+}
+
+// Reads the bindings back from the runtime (at hook time, after a state swap, after Present).
+void Requery(D3D11Ctx* c) {
+    ID3D11DeviceContext* x = static_cast<ID3D11DeviceContext*>(c->self);
+    ID3D11Buffer* b[kUseSlots];
+#define RQ(Stage, Idx) x->Stage##GetConstantBuffers(0, kUseSlots, b); NoteBinding(c->up, Idx, 0, kUseSlots, b); \
+    for (ID3D11Buffer* p : b) if (p) p->Release()
+    RQ(VS, 0); RQ(HS, 1); RQ(DS, 2); RQ(GS, 3); RQ(PS, 4); RQ(CS, 5);
+#undef RQ
+}
+
+// Gives up held writes for buffers only we still reference and nothing has bound: nobody can read them any more.
+void Sweep(D3D11Ctx* c) {
+    Uploads* u = c->up;
+    if (!u) return;
+    for (size_t i = u->dirty.size(); i-- > 0;) {
+        CbShadow* s = u->dirty[i];
+        s->res->AddRef();
+        if (s->res->Release() != 1) continue;
+        bool isBound = false;
+        for (unsigned st = 0; st < kStages; ++st)
+            for (unsigned k = 0; k < kUseSlots; ++k) isBound |= u->bound[st][k] == s;
+        if (!isBound) DropDirty(c, s);
+    }
+}
+
+void StopDeferring(D3D11Ctx* c) {
+    if (!c->up) return;
+    PushAll(c); c->up->active = false;
+}
+void FreeUploads(D3D11Ctx* c) {        // the context is going away: release references without uploading
+    if (!c->up) return;
+    while (!c->up->dirty.empty()) DropDirty(c, c->up->dirty.back());
+    delete c->up; c->up = nullptr;
+}
+
+#define NEXT(Slot, ...) reinterpret_cast<Fn>(c->up->next[Slot])(__VA_ARGS__)
+template <unsigned Slot, unsigned Stage>
+void STDMETHODCALLTYPE H_UseSetCB(ID3D11DeviceContext* self, UINT start, UINT num, ID3D11Buffer* const* pp) {
+    typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext*, UINT, UINT, ID3D11Buffer* const*);
+    CTX11(); NoteBinding(c->up, Stage, start, num, pp);
+    NEXT(Slot, self, start, num, pp);
+}
+template <unsigned Slot, unsigned Stage>
+void STDMETHODCALLTYPE H_UseSetCB1(ID3D11DeviceContext1* self, UINT start, UINT num, ID3D11Buffer* const* pp,
+        const UINT* first, const UINT* count) {
+    typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext1*, UINT, UINT, ID3D11Buffer* const*, const UINT*, const UINT*);
+    D3D11Ctx* c = FromSelf<D3D11Ctx>(self); NoteBinding(c->up, Stage, start, num, pp);
+    NEXT(Slot, self, start, num, pp, first, count);
+}
+void STDMETHODCALLTYPE H_UseDrawIndexed(ID3D11DeviceContext* self, UINT n, UINT start, INT base) {
+    typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext*, UINT, UINT, INT);
+    CTX11(); PushBound(c, 0, 4); NEXT(S_DrawIndexed, self, n, start, base);
+}
+void STDMETHODCALLTYPE H_UseDraw(ID3D11DeviceContext* self, UINT n, UINT start) {
+    typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext*, UINT, UINT);
+    CTX11(); PushBound(c, 0, 4); NEXT(S_Draw, self, n, start);
+}
+void STDMETHODCALLTYPE H_UseDrawIndexedInstanced(ID3D11DeviceContext* self, UINT n, UINT inst, UINT start, INT base, UINT first) {
+    typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext*, UINT, UINT, UINT, INT, UINT);
+    CTX11(); PushBound(c, 0, 4); NEXT(S_DrawIndexedInstanced, self, n, inst, start, base, first);
+}
+void STDMETHODCALLTYPE H_UseDrawInstanced(ID3D11DeviceContext* self, UINT n, UINT inst, UINT start, UINT first) {
+    typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext*, UINT, UINT, UINT, UINT);
+    CTX11(); PushBound(c, 0, 4); NEXT(S_DrawInstanced, self, n, inst, start, first);
+}
+void STDMETHODCALLTYPE H_UseDrawAuto(ID3D11DeviceContext* self) {
+    typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext*);
+    CTX11(); PushBound(c, 0, 4); NEXT(S_DrawAuto, self);
+}
+template <unsigned Slot, unsigned First, unsigned Last>   // indirect draws and DispatchIndirect share a signature
+void STDMETHODCALLTYPE H_UseIndirect(ID3D11DeviceContext* self, ID3D11Buffer* args, UINT off) {
+    typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
+    CTX11(); PushBound(c, First, Last); NEXT(Slot, self, args, off);
+}
+void STDMETHODCALLTYPE H_UseDispatch(ID3D11DeviceContext* self, UINT x, UINT y, UINT z) {
+    typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext*, UINT, UINT, UINT);
+    CTX11(); PushBound(c, kCsStage, kCsStage); NEXT(S_Dispatch, self, x, y, z);
+}
+void STDMETHODCALLTYPE H_UseExecuteCommandList(ID3D11DeviceContext* self, ID3D11CommandList* cl, BOOL restore) {
+    typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext*, ID3D11CommandList*, BOOL);
+    CTX11(); PushAll(c);               // the list may read any buffer
+    NEXT(S_ExecuteCommandList, self, cl, restore);
+    if (!restore) memset(c->up->mask, 0, sizeof(c->up->mask)), memset(c->up->bound, 0, sizeof(c->up->bound));
+}
+void STDMETHODCALLTYPE H_UseClearState(ID3D11DeviceContext* self) {
+    typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext*);
+    CTX11(); NEXT(S_ClearState, self);
+    memset(c->up->mask, 0, sizeof(c->up->mask)); memset(c->up->bound, 0, sizeof(c->up->bound));
+    Sweep(c);
+}
+void STDMETHODCALLTYPE H_UseSwapState(ID3D11DeviceContext1* self, ID3DDeviceContextState* st, ID3DDeviceContextState** prev) {
+    typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext1*, ID3DDeviceContextState*, ID3DDeviceContextState**);
+    D3D11Ctx* c = FromSelf<D3D11Ctx>(self); NEXT(S_SwapDeviceContextState, self, st, prev);
+    Requery(c);
+}
+#undef NEXT
+
+// Wraps whatever is in the vtable, so it must be installed after every other hook.
+void InstallDeferHooks(D3D11Ctx* c) {
+    c->up = new (std::nothrow) Uploads();
+    if (!c->up) return;
+#define WR(Slot, ...) c->up->next[Slot] = c->vt[Slot]; c->vt[Slot] = reinterpret_cast<void*>(&__VA_ARGS__)
+#define CB(Stage, Idx) WR(S_##Stage##SetConstantBuffers, H_UseSetCB<S_##Stage##SetConstantBuffers, Idx>); \
+    WR(S_##Stage##SetCB1, H_UseSetCB1<S_##Stage##SetCB1, Idx>)
+    CB(VS, 0); CB(HS, 1); CB(DS, 2); CB(GS, 3); CB(PS, 4); CB(CS, 5);
+    WR(S_DrawIndexed, H_UseDrawIndexed); WR(S_Draw, H_UseDraw);
+    WR(S_DrawIndexedInstanced, H_UseDrawIndexedInstanced); WR(S_DrawInstanced, H_UseDrawInstanced);
+    WR(S_DrawAuto, H_UseDrawAuto);
+    WR(S_DrawIndexedInstancedIndirect, H_UseIndirect<S_DrawIndexedInstancedIndirect, 0, 4>);
+    WR(S_DrawInstancedIndirect, H_UseIndirect<S_DrawInstancedIndirect, 0, 4>);
+    WR(S_Dispatch, H_UseDispatch); WR(S_DispatchIndirect, H_UseIndirect<S_DispatchIndirect, 5, 5>);
+    WR(S_ExecuteCommandList, H_UseExecuteCommandList); WR(S_ClearState, H_UseClearState);
+    WR(S_SwapDeviceContextState, H_UseSwapState);
+#undef CB
+#undef WR
+}
+
+HRESULT STDMETHODCALLTYPE H_Map(ID3D11DeviceContext* self, ID3D11Resource* res, UINT sub, D3D11_MAP type, UINT flags,
+        D3D11_MAPPED_SUBRESOURCE* out) {
+    CTX11();
+    if (type == D3D11_MAP_WRITE_DISCARD && sub == 0 && flags == 0 && out && CanTrack(c)) {
+        if (CbShadow* s = ShadowOf(res, true)) {
+            if (s->mapped) return E_INVALIDARG;                   // as the runtime does for a double Map
+            s->mapped = true;
+            s->brokeBatch = c->blk.batchType != BatchType::None;
+            if (!g_cfg.d3d11SkipCB && !Deferring(c)) c->Flush(S_Map);   // otherwise the upload decides
+            out->pData = s->pending; out->RowPitch = out->DepthPitch = s->size;
+            return S_OK;
+        }
+    }
+    c->Flush(S_Map);
+    if (type != D3D11_MAP_READ) Settle(c, res);                   // e.g. WRITE_NO_OVERWRITE
+    else Materialize(c, res);
+    return O11(c, S_Map, Map, res, sub, type, flags, out);
+}
+
+void STDMETHODCALLTYPE H_Unmap(ID3D11DeviceContext* self, ID3D11Resource* res, UINT sub) {
+    CTX11();
+    CbShadow* s = sub == 0 ? ShadowOf(res, false) : nullptr;
+    if (!s || !s->mapped) { O11(c, S_Unmap, Unmap, res, sub); return; }
+    s->mapped = false;
+    if (Deferring(c)) { c->Count(U_Map); MarkDirty(c, s); return; }
+    DropDirty(c, s);                                              // this write supersedes a held one
+    const bool same = s->Matches(s->pending);
+    c->Count(U_Map);
+    if (same) {
+        c->Count(U_MapSame);
+        if (s->brokeBatch) c->Count(U_MapSameBroke);
+        if (g_cfg.d3d11SkipCB && CanTrack(c)) { c->stats.droppedStates++; return; }
+    }
+    c->Flush(S_Map);                                              // pending draws must see the old contents
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    if (FAILED(O11(c, S_Map, Map, res, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m)) || !m.pData) { s->valid = false; return; }
+    memcpy(m.pData, s->pending, s->size);
+    O11(c, S_Unmap, Unmap, res, 0u);
+    s->Remember(s->pending);
+}
+
+// Common part of UpdateSubresource and UpdateSubresource1. Returns true if the call must be swallowed.
+bool FilterUpdate(D3D11Ctx* c, unsigned slot, ID3D11Resource* res, UINT sub, const D3D11_BOX* box, const void* data) {
+    CbShadow* s = (sub == 0 && !box && data && CanTrack(c)) ? ShadowOf(res, true) : nullptr;
+    if (!s) { c->Flush(slot); Settle(c, res); return false; }     // partial update, not a CB, or untrackable
+    if (Deferring(c) && !s->dynamic) {                            // (on a DYNAMIC buffer the call is invalid)
+        memcpy(s->pending, data, s->size);
+        c->Count(U_Upd); MarkDirty(c, s);
+        return true;
+    }
+    DropDirty(c, s);
+    const bool same = s->Matches(data);
+    c->Count(U_Upd);
+    if (same) {
+        c->Count(U_UpdSame);
+        if (c->blk.batchType != BatchType::None) c->Count(U_UpdSameBroke);
+        if (g_cfg.d3d11SkipCB) { c->stats.droppedStates++; return true; }
+    }
+    c->Flush(slot);
+    s->Remember(data);
+    return false;
+}
+
+void STDMETHODCALLTYPE H_UpdateSubresource(ID3D11DeviceContext* self, ID3D11Resource* res, UINT sub, const D3D11_BOX* box,
+        const void* data, UINT rowPitch, UINT depthPitch) {
+    CTX11();
+    if (FilterUpdate(c, S_UpdateSubresource, res, sub, box, data)) return;
+    O11(c, S_UpdateSubresource, UpdateSubresource, res, sub, box, data, rowPitch, depthPitch);
+}
+
+void STDMETHODCALLTYPE H_UpdateSubresource1(ID3D11DeviceContext1* self, ID3D11Resource* res, UINT sub, const D3D11_BOX* box,
+        const void* data, UINT rowPitch, UINT depthPitch, UINT copyFlags) {
+    D3D11Ctx* c = FromSelf<D3D11Ctx>(self);
+    if (FilterUpdate(c, S_UpdateSubresource1, res, sub, box, data)) return;
+    typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext1*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT, UINT);
+    reinterpret_cast<Fn>(c->origVt[S_UpdateSubresource1])(self, res, sub, box, data, rowPitch, depthPitch, copyFlags);
+}
+
+void STDMETHODCALLTYPE H_CopyResource(ID3D11DeviceContext* self, ID3D11Resource* dst, ID3D11Resource* src) {
+    CTX11();
+    Materialize(c, src); c->Flush(S_CopyResource); Settle(c, dst);
+    O11(c, S_CopyResource, CopyResource, dst, src);
+}
+
+void STDMETHODCALLTYPE H_CopySubresourceRegion(ID3D11DeviceContext* self, ID3D11Resource* dst, UINT dstSub, UINT x, UINT y,
+        UINT z, ID3D11Resource* src, UINT srcSub, const D3D11_BOX* box) {
+    CTX11();
+    Materialize(c, src); c->Flush(S_CopySubresourceRegion); Settle(c, dst);
+    O11(c, S_CopySubresourceRegion, CopySubresourceRegion, dst, dstSub, x, y, z, src, srcSub, box);
+}
+
+void STDMETHODCALLTYPE H_CopySubresourceRegion1(ID3D11DeviceContext1* self, ID3D11Resource* dst, UINT dstSub, UINT x, UINT y,
+        UINT z, ID3D11Resource* src, UINT srcSub, const D3D11_BOX* box, UINT copyFlags) {
+    D3D11Ctx* c = FromSelf<D3D11Ctx>(self);
+    Materialize(c, src); c->Flush(S_CopySubresourceRegion1); Settle(c, dst);
+    typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext1*, ID3D11Resource*, UINT, UINT, UINT, UINT, ID3D11Resource*, UINT,
+                                         const D3D11_BOX*, UINT);
+    reinterpret_cast<Fn>(c->origVt[S_CopySubresourceRegion1])(self, dst, dstSub, x, y, z, src, srcSub, box, copyFlags);
+}
+
+void STDMETHODCALLTYPE H_CopyStructureCount(ID3D11DeviceContext* self, ID3D11Buffer* dst, UINT off,
+        ID3D11UnorderedAccessView* src) {
+    CTX11();
+    c->Flush(S_CopyStructureCount); Settle(c, dst);
+    O11(c, S_CopyStructureCount, CopyStructureCount, dst, off, src);
+}
+
+void STDMETHODCALLTYPE H_DiscardResource(ID3D11DeviceContext1* self, ID3D11Resource* res) {
+    D3D11Ctx* c = FromSelf<D3D11Ctx>(self);
+    c->Flush(S_DiscardResource); Settle(c, res);
+    typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext1*, ID3D11Resource*);
+    reinterpret_cast<Fn>(c->origVt[S_DiscardResource])(self, res);
+}
+
+void STDMETHODCALLTYPE H_SetPredication(ID3D11DeviceContext* self, ID3D11Predicate* p, BOOL value) {
+    CTX11();
+    c->Flush(S_SetPredication);
+    if (p) PushAll(c);                 // uploads issued under predication could be discarded
+    O11(c, S_SetPredication, SetPredication, p, value);
+    c->predicated = p != nullptr;
+    InterlockedIncrement(&g_cbGen);
+}
+
+// Immediate contexts only: deferred writes are covered by the generation bump in H_ExecuteCommandList.
+void InstallUploadHooks(D3D11Ctx* c) {
+#define UP(Slot, Fn) c->vt[Slot] = reinterpret_cast<void*>(&Fn)
+    UP(S_Map, H_Map); UP(S_Unmap, H_Unmap);
+    UP(S_UpdateSubresource, H_UpdateSubresource); UP(S_UpdateSubresource1, H_UpdateSubresource1);
+    UP(S_CopyResource, H_CopyResource); UP(S_CopySubresourceRegion, H_CopySubresourceRegion);
+    UP(S_CopySubresourceRegion1, H_CopySubresourceRegion1); UP(S_CopyStructureCount, H_CopyStructureCount);
+    UP(S_DiscardResource, H_DiscardResource); UP(S_SetPredication, H_SetPredication);
+#undef UP
+}
+
 // QueryInterface: a SUCCESSFUL query for an interface outside {IUnknown, DeviceChild, DeviceContext 1-4, UserDefinedAnnotation,
 // Multithread} exposes calls we don't intercept -> switch this context to pass-through. Failed queries are ignored.
 HRESULT STDMETHODCALLTYPE H_QueryInterface(ID3D11DeviceContext* self, REFIID riid, void** pp) {
@@ -537,12 +972,13 @@ HRESULT STDMETHODCALLTYPE H_QueryInterface(ID3D11DeviceContext* self, REFIID rii
     // Special K ask for private / newer GUIDs to detect each other) and must not cost the game its coalescing.
     if (SUCCEEDED(hr) && !cc->passthrough) {
         if (IsEqualIID(riid, __uuidof(ID3D11Multithread))) {
+            StopDeferring(cc);                         // the held-write list is not thread-safe
             cc->mtSeen = true;                         // harmless until protection is actually switched on: polled per Present
         } else if (!(IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(ID3D11DeviceChild)) ||
                      IsEqualIID(riid, __uuidof(ID3D11DeviceContext))  || IsEqualIID(riid, __uuidof(ID3D11DeviceContext1)) ||
                      IsEqualIID(riid, __uuidof(ID3D11DeviceContext2)) || IsEqualIID(riid, __uuidof(ID3D11DeviceContext3)) ||
                      IsEqualIID(riid, __uuidof(ID3D11DeviceContext4)) || IsEqualIID(riid, __uuidof(ID3DUserDefinedAnnotation)))) {
-            cc->Flush(); cc->passthrough = true;
+            StopDeferring(cc); cc->Flush(); cc->passthrough = true; StopTracking();
             LogGuid("D3D11 context handed out an interface we do not intercept (coalescing disabled for it):", riid);
         }
     }
@@ -556,17 +992,18 @@ ULONG STDMETHODCALLTYPE H_Release(ID3D11DeviceContext* self) {
     Fn rel    = reinterpret_cast<Fn>(c->origVt[S_Release]);
     D3D11Ctx* cc = c;
     if (addRef(self) == 2) {                       // ours is the last reference: this Release destroys the object
+        PushAll(cc);                               // the runtime may hand this immediate context out again
         cc->Flush(); cc->PublishStats();
         rel(self);                                 // drop the temporary reference
         *reinterpret_cast<void***>(self) = cc->origVt;   // runtime teardown must see its own, unpatched vtable
         const ULONG r = rel(self);
-        if (r == 0) g_pool.Free(cc);
+        if (r == 0) { FreeUploads(cc); g_pool.Free(cc); }
         else { cc->InvalidateAll(); *reinterpret_cast<void***>(self) = cc->vt; }   // another thread grabbed a ref meanwhile: stay hooked
         return r;
     }
     rel(self);                                     // drop the temporary reference
     const ULONG r = rel(self);
-    if (r == 0) g_pool.Free(cc);                   // refcount did not look like we expected: still reclaim the slot
+    if (r == 0) { FreeUploads(cc); g_pool.Free(cc); }  // refcount did not look like we expected: still reclaim the slot
     return r;
 }
 
@@ -797,6 +1234,15 @@ void LogSuggestion(const unsigned long long* t) {
     Suggest("D3D11", "ShaderResourceDedup", g_cfg.d3d11SRVDedup, t[B_SRV] >= kMinBinds ? srvSame >= 1.0 : -1,
             t[B_SRV] >= kMinBinds ? "%.2f%% of binds redundant" : "too few binds to matter", srvSame);
 
+    const bool deferOn = g_cfg.d3d11DeferCB != 0;
+    const unsigned long long writes = t[U_Map] + t[U_Upd];
+    const unsigned long long checked = deferOn ? t[D_Pushed] : writes;
+    Suggest("D3D11", "SkipUnchangedConstants", g_cfg.d3d11SkipCB, -1 /* only a frame-time test can tell */,
+            "%.2f%% of uploads unchanged; compare frame times", pc(deferOn ? t[D_PushedSame] : t[U_MapSame] + t[U_UpdSame], checked));
+    const unsigned long long avoided = t[D_Held] > t[D_Pushed] ? t[D_Held] - t[D_Pushed] : 0;
+    Suggest("D3D11", "UploadOnlyWhenUsed", g_cfg.d3d11DeferCB, -1,
+            deferOn ? "%.2f%% of writes not uploaded so far; compare frame times" : "not measured while off", pc(avoided, t[D_Held]));
+
     LogText("suggest [D3D11] Diagnostics=0   ; turn off again after reading this");
 }
 
@@ -822,6 +1268,15 @@ void LogDiag() {
              v[B_CB], v[B_CBSame], v[B_CBSameBroke], v[B_SRV], v[B_SRVSame], v[B_SRVSameBroke], v[B_CB1],
              v[B_CB1Same], v[B_CB1SameBroke]);
     LogText(m);
+    snprintf(m, sizeof(m), "diag constant uploads | Map %llu, unchanged %llu, unchanged that ended a batch %llu | "
+             "UpdateSubresource %llu, unchanged %llu, unchanged that ended a batch %llu",
+             v[U_Map], v[U_MapSame], v[U_MapSameBroke], v[U_Upd], v[U_UpdSame], v[U_UpdSameBroke]);
+    LogText(m);
+    if (g_cfg.d3d11DeferCB) {          // unchanged uploads are then judged when a draw needs them, not when written
+        snprintf(m, sizeof(m), "diag deferred uploads | writes held %llu | replaced before use %llu | uploaded %llu, "
+                 "of those unchanged %llu", v[D_Held], v[D_Replaced], v[D_Pushed], v[D_PushedSame]);
+        LogText(m);
+    }
 
     static unsigned long long total[kDiagCount];    // whole session
     static unsigned interval;
@@ -937,9 +1392,13 @@ void* HookContext(ID3D11DeviceContext* ctx) {
 
     if (g_cfg.d3d11CBDedup || g_cfg.d3d11Diag) InstallCbHooks(c);
     if (g_cfg.d3d11SRVDedup || g_cfg.d3d11Diag) InstallSrvHooks(c);
+    c->up = nullptr;
+    if ((g_cfg.d3d11SkipCB || g_cfg.d3d11DeferCB || g_cfg.d3d11Diag) && !c->deferred) InstallUploadHooks(c);
+    if (g_cfg.d3d11DeferCB && !c->deferred) InstallDeferHooks(c);      // last: it wraps the hooks above
 
     g_pool.Publish(c);                 // visible to Find()/Present from here on
     *reinterpret_cast<void***>(ctx) = c->vt;
+    if (c->up) Requery(c);             // FB_WrapD3D11Context may hook a context that already has bindings
     if (c->deferred) {
         if (InterlockedIncrement(&g_defHooked) == 1) LogText("first D3D11 deferred context hooked (further ones are only counted)");
     } else if (InterlockedIncrement(&g_immHooked) == 1) {
@@ -981,7 +1440,11 @@ void* D3D11_Wrap(void* p) {
 bool D3D11_Control(void* p, bool destroy) {
     if (D3D11Ctx* c = g_pool.Find(*reinterpret_cast<void**>(p))) {
         c->Flush(); c->PublishStats();
-        if (destroy) { *reinterpret_cast<void***>(p) = c->origVt; g_pool.Free(c); }
+        if (destroy) {                 // writes made while unhooked are invisible to us
+            StopDeferring(c); c->Flush();
+            *reinterpret_cast<void***>(p) = c->origVt; FreeUploads(c); g_pool.Free(c);
+            InterlockedIncrement(&g_cbGen);
+        }
         return true;
     }
     if (D3D11DevCtx* d = g_devs.Find(*reinterpret_cast<void**>(p))) {
@@ -1000,12 +1463,13 @@ void D3D11_OnPostPresent() {
         if (c->deferred || c->passthrough) return;
         c->ForgetSrv();                // a flip-model Present unbinds the back buffer, whatever Resync says
         if (g_cfg.d3d11Resync) c->InvalidateAll();
+        if (c->up) { Requery(c); Sweep(c); }   // overlays may have rebound; drop writes nobody can read any more
         if (c->mtSeen) {               // multithread protection ON => the app may call us from several threads: step aside
             typedef HRESULT (STDMETHODCALLTYPE* QIFn2)(ID3D11DeviceContext*, REFIID, void**);
             ID3D11Multithread* mt = nullptr;
             if (SUCCEEDED(reinterpret_cast<QIFn2>(c->origVt[S_QI])(c->self, __uuidof(ID3D11Multithread), reinterpret_cast<void**>(&mt))) && mt) {
                 if (mt->GetMultithreadProtected()) {
-                    c->Flush(); c->passthrough = true;
+                    StopDeferring(c); c->Flush(); c->passthrough = true; StopTracking();
                     LogText("ID3D11Multithread protection switched on - coalescing disabled for this context");
                 }
                 mt->Release();

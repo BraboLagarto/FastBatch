@@ -89,7 +89,7 @@ void LogGuid(const char* prefix, const GUID& g);
 //   [D3D12]         DrawMerge=1   (merge contiguous single-instance DrawIndexedInstanced)
 //   [Compat]        D3D11_ResyncAfterPresent=1     (drop cached D3D11 state after every Present: overlays render there)
 //   [Chain]         d3d11=<dll> / d3d9=<dll> / d3d12=<dll>   (load this DLL instead of the one in System32; relative = next to the exe)
-struct Config { int d3d9MergeIndexed; int d3d9BatchUP; int d3d11MergeDraws; int d3d11Resync; int d3d9BatchUPVertex; int d3d9BatchUPIndexed; int d3d11Instanced; int d3d11InstanceRange; int d3d11Diag; int d3d11CBDedup; int d3d11SRVDedup; int d3d12MergeDraws; int d3d12Diag; int d3d12BindDedup; };
+struct Config { int d3d9MergeIndexed; int d3d9BatchUP; int d3d11MergeDraws; int d3d11Resync; int d3d9BatchUPVertex; int d3d9BatchUPIndexed; int d3d11Instanced; int d3d11InstanceRange; int d3d11Diag; int d3d11CBDedup; int d3d11SRVDedup; int d3d12MergeDraws; int d3d12Diag; int d3d12BindDedup; int d3d11SkipCB; int d3d11DeferCB; };
 extern Config g_cfg;
 void LoadConfig();
 

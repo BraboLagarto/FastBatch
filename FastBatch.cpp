@@ -132,12 +132,13 @@ void LogGuid(const char* prefix, const GUID& g) {
 }
 
 HMODULE g_self = nullptr;
-Config  g_cfg  = { 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1 };
+Config  g_cfg  = { 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 0, 0 };
 
 namespace {
 const char kDefaultIni[] = R"FBINI(; FastBatch.ini - created automatically on first run. Keep it next to the game executable.
 ; 1 = on, 0 = off. Read once at startup: restart the game after editing.
-; Delete this file to get a fresh copy with the defaults.
+; Delete this file to get a fresh copy with the defaults. Options added by a newer version are appended to an
+; existing file with their default value; your own settings are never changed.
 
 [FastBatch]
 ; Merge contiguous draw calls (D3D11). Turn off to keep only the state de-duplication.
@@ -156,6 +157,10 @@ InstanceRangeMerge=1
 ; Drop *SetConstantBuffers/1 and *SetShaderResources calls that rebind exactly what is already bound
 ConstantBufferDedup=1
 ShaderResourceDedup=1
+; EXPERIMENTAL: do not upload a constant buffer whose contents did not change (immediate context only)
+SkipUnchangedConstants=0
+; EXPERIMENTAL: hold constant buffer writes until a draw or dispatch uses the buffer (immediate context only)
+UploadOnlyWhenUsed=0
 ; 1 = log what ends batches and how redundant the binds are, plus a suggested configuration. Costs a little CPU.
 Diagnostics=0
 
@@ -192,6 +197,38 @@ bool IniPath(wchar_t (&path)[MAX_PATH + 32]) {
 }
 }
 
+// Adds to an existing ini every key of the default text that it lacks. [Chain] is left alone (empty means unset).
+void AddMissingKeys(const wchar_t* path) {
+    wchar_t section[32] = L"", key[48], value[16], probe[4];
+    uint64_t added = 0, failed = 0;
+    for (const char* p = kDefaultIni; *p;) {
+        const char* end = p;
+        while (*end && *end != '\n') ++end;
+        if (*p == '[') {
+            size_t n = 0;
+            for (const char* q = p + 1; q < end && *q != ']' && n + 1 < 32; ++q) section[n++] = (wchar_t)*q;
+            section[n] = 0;
+        } else if (*p != ';' && p != end && lstrcmpW(section, L"Chain") != 0) {
+            const char* q = p;
+            size_t n = 0;
+            for (; q < end && *q != '=' && n + 1 < 48; ++q) key[n++] = (wchar_t)*q;
+            key[n] = 0;
+            if (q < end && *q == '=') {
+                n = 0;
+                for (++q; q < end && n + 1 < 16; ++q) value[n++] = (wchar_t)*q;
+                value[n] = 0;
+                // "\x01" can only come back when the key is absent
+                GetPrivateProfileStringW(section, key, L"\x01", probe, 4, path);
+                if (probe[0] == L'\x01') {
+                    if (WritePrivateProfileStringW(section, key, value, path)) ++added; else ++failed;
+                }
+            }
+        }
+        p = *end ? end + 1 : end;
+    }
+    if (added || failed) LogCounters("FastBatch.ini updated | options added | could not be written", added, failed, 0, 0);
+}
+
 // Writes the default ini when there is none. CREATE_NEW makes it race-free if several wrappers start together.
 void CreateDefaultIni(const wchar_t* path) {
     if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) return;
@@ -216,6 +253,7 @@ void LoadConfig() {
     wchar_t path[MAX_PATH + 32];
     if (!IniPath(path)) return;
     CreateDefaultIni(path);
+    AddMissingKeys(path);
     g_cfg.d3d9MergeIndexed = GetPrivateProfileIntW(L"FastBatch", L"D3D9_MergeIndexedDraws", 1, path) != 0;
     g_cfg.d3d9BatchUP      = GetPrivateProfileIntW(L"FastBatch", L"D3D9_BatchUP", 1, path) != 0;
     g_cfg.d3d11MergeDraws  = GetPrivateProfileIntW(L"FastBatch", L"D3D11_MergeDraws", 1, path) != 0;
@@ -226,6 +264,8 @@ void LoadConfig() {
     g_cfg.d3d11Diag          = GetPrivateProfileIntW(L"D3D11", L"Diagnostics", 0, path) != 0;
     g_cfg.d3d11CBDedup       = GetPrivateProfileIntW(L"D3D11", L"ConstantBufferDedup", 1, path) != 0;
     g_cfg.d3d11SRVDedup      = GetPrivateProfileIntW(L"D3D11", L"ShaderResourceDedup", 1, path) != 0;
+    g_cfg.d3d11SkipCB        = GetPrivateProfileIntW(L"D3D11", L"SkipUnchangedConstants", 0, path) != 0;
+    g_cfg.d3d11DeferCB       = GetPrivateProfileIntW(L"D3D11", L"UploadOnlyWhenUsed", 0, path) != 0;
     g_cfg.d3d12Diag          = GetPrivateProfileIntW(L"D3D12", L"Diagnostics", 0, path) != 0;
     g_cfg.d3d12MergeDraws    = GetPrivateProfileIntW(L"D3D12", L"DrawMerge", 1, path) != 0;
     g_cfg.d3d12BindDedup     = GetPrivateProfileIntW(L"D3D12", L"BindDedup", 1, path) != 0;
