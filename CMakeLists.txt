@@ -20,12 +20,16 @@ endif()
 option(FB_BUILD_BOTH_ARCHS "Also build the other architecture (x86 <-> x64) via ExternalProject" ON)
 option(FB_INNER_BUILD      "Internal: set for the nested other-arch build"                      OFF)
 mark_as_advanced(FB_INNER_BUILD)
+option(FB_USE_AVX2 "Build the x64 DLLs with AVX2 (they then require an AVX2 CPU)"   OFF)
 
 # ---- per-architecture settings (spec section 6) --------------------------------------------
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     set(FB_ARCH "x64")
     set(FB_DLL_SUFFIX "64")
-    set(FB_ARCH_FLAG /arch:AVX2)
+    set(FB_ARCH_FLAG "")                 # SSE2 is the x64 baseline; /arch:SSE2 is not an x64 option
+    if(FB_USE_AVX2)
+        set(FB_ARCH_FLAG /arch:AVX2)
+    endif()
 else()
     set(FB_ARCH "x86")
     set(FB_DLL_SUFFIX "32")
@@ -115,7 +119,7 @@ if(FB_BUILD_BOTH_ARCHS AND NOT FB_INNER_BUILD)
         CMAKE_GENERATOR          "${CMAKE_GENERATOR}"
         CMAKE_GENERATOR_PLATFORM "${FB_OTHER_PLATFORM}"
         CMAKE_GENERATOR_TOOLSET  "${CMAKE_GENERATOR_TOOLSET}"
-        CMAKE_ARGS   -DFB_INNER_BUILD=ON -DFB_BUILD_BOTH_ARCHS=OFF
+        CMAKE_ARGS   -DFB_INNER_BUILD=ON -DFB_BUILD_BOTH_ARCHS=OFF -DFB_USE_AVX2=${FB_USE_AVX2}
         BUILD_COMMAND   ${CMAKE_COMMAND} --build <BINARY_DIR> --config $<CONFIG> --target fb_all
         INSTALL_COMMAND ""
         BUILD_ALWAYS ON
