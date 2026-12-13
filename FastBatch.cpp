@@ -132,7 +132,7 @@ void LogGuid(const char* prefix, const GUID& g) {
 }
 
 HMODULE g_self = nullptr;
-Config  g_cfg  = { 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 0, 0 };
+Config  g_cfg  = { 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 0, 0 };
 
 namespace {
 const char kDefaultIni[] = R"FBINI(; FastBatch.ini - created automatically on first run. Keep it next to the game executable.
@@ -164,27 +164,41 @@ UploadOnlyWhenUsed=0
 ; 1 = log what ends batches and how redundant the binds are, plus a suggested configuration. Costs a little CPU.
 Diagnostics=0
 
-[D3D12]
-; Merge contiguous single-instance DrawIndexedInstanced draws
-DrawMerge=1
-; Drop calls that rebind exactly what is already bound: descriptor heaps, the compute root signature, root descriptor
-; tables and root CBV/SRV/UAV views. Root constants and index/vertex buffers are left alone.
-BindDedup=1
-Diagnostics=0
-
 [Compat]
 ; Forget cached D3D11 state after every Present (overlays such as Special K, ReShade or RTSS draw there)
 D3D11_ResyncAfterPresent=1
 
 [Chain]
 ; Load ANOTHER wrapper behind FastBatch instead of the system DLL, e.g. a renamed ReShade, Special K or dgVoodoo.
-; The key is the API (d3d9, d3d11, d3d12); the value is a file name next to the game executable, or a full path.
+; The key is the API (d3d9, d3d11); the value is a file name next to the game executable, or a full path.
 ; Leave a key empty to use the DLL in System32. Pointing a key at FastBatch itself is ignored.
-; Example: d3d12=d3d12_next.dll
+; Example: d3d11=d3d11_next.dll
 d3d9=
 d3d11=
-d3d12=
 )FBINI";
+
+// Every switch as it was read, so a log says by itself what the session ran with.
+void LogConfig(bool iniFound) {
+    struct Item { const char* name; int value; };
+    const Item general[] = {
+        { "ini found", iniFound ? 1 : 0 }, { "D3D11_MergeDraws", g_cfg.d3d11MergeDraws },
+        { "D3D9_MergeIndexedDraws", g_cfg.d3d9MergeIndexed }, { "D3D9_BatchUP", g_cfg.d3d9BatchUP },
+        { "D3D9_BatchUPVertex", g_cfg.d3d9BatchUPVertex }, { "D3D9_BatchUPIndexed", g_cfg.d3d9BatchUPIndexed },
+        { "D3D11_ResyncAfterPresent", g_cfg.d3d11Resync } };
+    const Item d3d11[] = {
+        { "InstancedBatching", g_cfg.d3d11Instanced }, { "InstanceRangeMerge", g_cfg.d3d11InstanceRange },
+        { "ConstantBufferDedup", g_cfg.d3d11CBDedup }, { "ShaderResourceDedup", g_cfg.d3d11SRVDedup },
+        { "SkipUnchangedConstants", g_cfg.d3d11SkipCB }, { "UploadOnlyWhenUsed", g_cfg.d3d11DeferCB },
+        { "Diagnostics", g_cfg.d3d11Diag } };
+    auto line = [](const char* head, const Item* items, size_t n) {
+        LineBuf l;
+        l.S(head);
+        for (size_t i = 0; i < n; ++i) { l.S(i ? " | " : " "); l.S(items[i].name); l.S("="); l.U((uint64_t)items[i].value, false); }
+        Emit(l);
+    };
+    line("[FastBatch] config:", general, sizeof(general) / sizeof(general[0]));
+    line("[FastBatch] config [D3D11]:", d3d11, sizeof(d3d11) / sizeof(d3d11[0]));
+}
 
 // FastBatch.ini next to the game executable
 bool IniPath(wchar_t (&path)[MAX_PATH + 32]) {
@@ -266,27 +280,14 @@ void LoadConfig() {
     g_cfg.d3d11SRVDedup      = GetPrivateProfileIntW(L"D3D11", L"ShaderResourceDedup", 1, path) != 0;
     g_cfg.d3d11SkipCB        = GetPrivateProfileIntW(L"D3D11", L"SkipUnchangedConstants", 0, path) != 0;
     g_cfg.d3d11DeferCB       = GetPrivateProfileIntW(L"D3D11", L"UploadOnlyWhenUsed", 0, path) != 0;
-    g_cfg.d3d12Diag          = GetPrivateProfileIntW(L"D3D12", L"Diagnostics", 0, path) != 0;
-    g_cfg.d3d12MergeDraws    = GetPrivateProfileIntW(L"D3D12", L"DrawMerge", 1, path) != 0;
-    g_cfg.d3d12BindDedup     = GetPrivateProfileIntW(L"D3D12", L"BindDedup", 1, path) != 0;
     g_cfg.d3d11Resync      = GetPrivateProfileIntW(L"Compat", L"D3D11_ResyncAfterPresent", 1, path) != 0;
-    LogCounters("config: D3D9 merge indexed | D3D9 batch UP | D3D11 merge draws | FastBatch.ini found",
-                (uint64_t)g_cfg.d3d9MergeIndexed, (uint64_t)g_cfg.d3d9BatchUP, (uint64_t)g_cfg.d3d11MergeDraws,
-                GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES ? 1 : 0);
+    LogConfig(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES);
 }
 
 void LogCounters(const char* label, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     LineBuf l;
     l.S("[FastBatch] "); l.S(label); l.S(": ");
     l.U(a, true); l.S(" | "); l.U(b, true); l.S(" | "); l.U(c, true); l.S(" | "); l.U(d, true);
-    Emit(l);
-}
-
-void LogD3D12Status(uint64_t hooked, uint64_t skipped, uint64_t passthrough) {
-    LineBuf l;
-    l.S("[FastBatch] D3D12 command lists | hooked: "); l.U(hooked, true);
-    l.S(" | skipped (created via newer IID): "); l.U(skipped, true);
-    l.S(" | switched to pass-through: "); l.U(passthrough, true);
     Emit(l);
 }
 
@@ -390,7 +391,7 @@ void LogOverlayScan(const char* when) {
     }
     // A d3d11.dll / dxgi.dll that is not the Windows one means another wrapper lives in the game folder.
     wchar_t sys[MAX_PATH]; const UINT sl = GetSystemDirectoryW(sys, MAX_PATH);
-    static const wchar_t* const kNames[] = { L"dxgi.dll", L"d3d11.dll", L"d3d9.dll", L"d3d12.dll" };
+    static const wchar_t* const kNames[] = { L"dxgi.dll", L"d3d11.dll", L"d3d9.dll" };
     for (const wchar_t* nm : kNames) {
         HMODULE m = GetModuleHandleW(nm);
         wchar_t path[MAX_PATH];
@@ -442,13 +443,12 @@ DWORD WINAPI ModuleSnapshotThread(LPVOID) {
 }
 
 // ---------------------------------------------------------------------------
-// DXGI Present hook (frame boundary for D3D11/D3D12)
+// DXGI Present hook (frame boundary for D3D11)
 // ---------------------------------------------------------------------------
 namespace {
 
 typedef HRESULT (STDMETHODCALLTYPE* PFN_Present)(IDXGISwapChain*, UINT, UINT);
 typedef HRESULT (STDMETHODCALLTYPE* PFN_Present1)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
-volatile LONG g_dxgiHooked = 0;
 
 // One original per patched vtable. Wrappers (ReShade, Special K ...) hand the game their own swap-chain class with its
 // own vtable, while the runtime's real swap chain has another: a single global "original" would make one of them call
@@ -530,46 +530,8 @@ void PatchSwapChain(IDXGISwapChain* sc) {
 
 } // namespace
 
-bool InstallDxgiPresentHook(IUnknown* deviceOrQueue, bool flipModel, void* existingSwapChain) {
-    if (existingSwapChain) {           // game-created swap chain handed to us (D3D11CreateDeviceAndSwapChain)
-        PatchSwapChain(static_cast<IDXGISwapChain*>(existingSwapChain));
-        InterlockedExchange(&g_dxgiHooked, 1);
-        return true;
-    }
-    if (!deviceOrQueue || InterlockedCompareExchange(&g_dxgiHooked, 1, 0) != 0) return true;
-
-    // Standard trick: create a throw-away swap chain on a hidden window to reach the shared vtable.
-    bool ok = false;
-    HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
-    typedef HRESULT (WINAPI* PFN_CF)(REFIID, void**);
-    PFN_CF cf = dxgi ? reinterpret_cast<PFN_CF>(GetProcAddress(dxgi, "CreateDXGIFactory1")) : nullptr;
-    IDXGIFactory* factory = nullptr;
-    if (cf && SUCCEEDED(cf(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&factory))) && factory) {
-        HWND hwnd = CreateWindowExW(0, L"STATIC", L"FBDummy", WS_OVERLAPPED, 0, 0, 8, 8, nullptr, nullptr,
-                                    GetModuleHandleW(nullptr), nullptr);
-        DXGI_SWAP_CHAIN_DESC d = {};
-        d.BufferDesc.Width = 8; d.BufferDesc.Height = 8; d.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        d.SampleDesc.Count = 1;
-        d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        d.BufferCount = flipModel ? 2 : 1;
-        d.OutputWindow = hwnd;
-        d.Windowed = TRUE;
-        d.SwapEffect = flipModel ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_DISCARD;
-        IDXGISwapChain* sc = nullptr;
-        if (hwnd && SUCCEEDED(factory->CreateSwapChain(deviceOrQueue, &d, &sc)) && sc) {
-            PatchSwapChain(sc);
-            sc->Release();
-            ok = true;
-            LogText("DXGI Present/Present1 hook installed via dummy swap chain");
-        }
-        if (hwnd) DestroyWindow(hwnd);
-        factory->Release();
-    }
-    if (!ok) {
-        InterlockedExchange(&g_dxgiHooked, 0);
-        LogText("DXGI Present hook unavailable - call FB_Flush(wrapper) before Present() yourself");
-    }
-    return ok;
+void InstallDxgiPresentHook(void* swapChain) {
+    if (swapChain) PatchSwapChain(static_cast<IDXGISwapChain*>(swapChain));
 }
 
 void OnPresent() {
@@ -577,7 +539,7 @@ void OnPresent() {
     const LONG f = InterlockedIncrement(&frames);
     if (f == 1) LogOverlayScan("first Present");
     else if (f == 900) LogOverlayScan("~15 s in");       // overlays that load late
-    D3D11_OnPresent(); D3D12_OnPresent();
+    D3D11_OnPresent();
 }
 void OnPostPresent() { D3D11_OnPostPresent(); }
 
@@ -605,23 +567,14 @@ BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID) {
 extern "C" {
     __declspec(dllexport) void* FB_API FB_WrapD3D9Device(void* p)  { return p ? fb::D3D9_Wrap(p)  : nullptr; }
     __declspec(dllexport) void* FB_API FB_WrapD3D11Context(void* p) { return p ? fb::D3D11_Wrap(p) : nullptr; }
-    __declspec(dllexport) void* FB_API FB_WrapD3D12CmdList(void* pDevice, void* pCmdList) {
-        return pCmdList ? fb::D3D12_Wrap(pDevice, pCmdList) : nullptr;
-    }
     __declspec(dllexport) void  FB_API FB_Flush(void* p) {
         if (!p) return;
         if (fb::D3D9_Control(p, false)) return;
-        if (fb::D3D11_Control(p, false)) return;
-        fb::D3D12_Control(p, false);
+        fb::D3D11_Control(p, false);
     }
     __declspec(dllexport) void  FB_API FB_Destroy(void* p) {   // flush + unhook (restores the original vtable)
         if (!p) return;
         if (fb::D3D9_Control(p, true)) return;
-        if (fb::D3D11_Control(p, true)) return;
-        fb::D3D12_Control(p, true);
-    }
-    // Extra (not in the spec): the global Sig_Draw / Sig_DrawIndexed command signatures for a hooked device.
-    __declspec(dllexport) void* FB_API FB_GetD3D12CommandSignature(void* pDevice, int indexed) {
-        return fb::D3D12_GetSig(pDevice, indexed);
+        fb::D3D11_Control(p, true);
     }
 }

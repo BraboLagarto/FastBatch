@@ -39,18 +39,15 @@ enum class BatchType : uint8_t {
     D3D9_Static_Indexed = 3,
     D3D11_Draw = 4,
     D3D11_DrawIndexed = 5,
-    D3D12_Indirect = 6,        // ExecuteIndirect (16-byte stride)
-    D3D12_IndirectIndexed = 7, // ExecuteIndirect (20-byte stride)
-    D3D11_DrawIndexedInstanced = 8,
-    D3D12_DrawIndexed = 9
+    D3D11_DrawIndexedInstanced = 8
 };
 
 struct alignas(64) FastStateBlock {
-    uintptr_t pActiveBuffer;    // D3D12 ArgBuffer, D3D11 IB/VB0, or D3D9 dynamic ring VB
+    uintptr_t pActiveBuffer;    // D3D11 IB/VB0, or D3D9 dynamic ring VB
     uint64_t  baseOffset;       // StartIndexLocation, StartVertex, or byte offset in ArgBuffer
     uint32_t  accumulatedCount; // merged vertices, indices, or indirect command count
     int32_t   baseVertex;       // BaseVertexIndex / BaseVertexLocation
-    uint32_t  stride;           // vertex stride (D3D9 UP) or 16/20 (D3D12 indirect)
+    uint32_t  stride;           // vertex stride (D3D9 UP)
     uint16_t  dirtyFlags;       // 1=Pipeline, 2=Resources, 4=IA/Stream, 8=RenderStates
     BatchType batchType;
     uint8_t   primitiveType;    // D3DPRIMITIVETYPE or D3D_PRIMITIVE_TOPOLOGY
@@ -85,16 +82,13 @@ void LogGuid(const char* prefix, const GUID& g);
 //   [D3D11]         ConstantBufferDedup=1   (drop *SetConstantBuffers/1 calls that rebind exactly what is bound)
 //   [D3D11]         ShaderResourceDedup=1   (same for *SetShaderResources)
 //   [D3D11]         Diagnostics=0     (log what breaks batches and how redundant CB/SRV binds are; default off)
-//   [D3D12]         Diagnostics=0   (log draw census, what ends batches, redundant IB/VB/heap/root binds; default off)
-//   [D3D12]         DrawMerge=1   (merge contiguous single-instance DrawIndexedInstanced)
 //   [Compat]        D3D11_ResyncAfterPresent=1     (drop cached D3D11 state after every Present: overlays render there)
-//   [Chain]         d3d11=<dll> / d3d9=<dll> / d3d12=<dll>   (load this DLL instead of the one in System32; relative = next to the exe)
-struct Config { int d3d9MergeIndexed; int d3d9BatchUP; int d3d11MergeDraws; int d3d11Resync; int d3d9BatchUPVertex; int d3d9BatchUPIndexed; int d3d11Instanced; int d3d11InstanceRange; int d3d11Diag; int d3d11CBDedup; int d3d11SRVDedup; int d3d12MergeDraws; int d3d12Diag; int d3d12BindDedup; int d3d11SkipCB; int d3d11DeferCB; };
+//   [Chain]         d3d11=<dll> / d3d9=<dll>   (load this DLL instead of the one in System32; relative = next to the exe)
+struct Config { int d3d9MergeIndexed; int d3d9BatchUP; int d3d11MergeDraws; int d3d11Resync; int d3d9BatchUPVertex; int d3d9BatchUPIndexed; int d3d11Instanced; int d3d11InstanceRange; int d3d11Diag; int d3d11CBDedup; int d3d11SRVDedup; int d3d11SkipCB; int d3d11DeferCB; };
 extern Config g_cfg;
 void LoadConfig();
 
 void LogCounters(const char* label, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
-void LogD3D12Status(uint64_t listsHooked, uint64_t listsSkipped, uint64_t listsPassthrough);
 void LogFrame(uint64_t frame, Stats& s);            // formats the summary line and zeroes `s`
 
 // Once per second or every 120 frames, whichever comes first.
@@ -118,7 +112,7 @@ inline uint64_t HashCombine(uint64_t h, uint64_t v) {
 HMODULE LoadSystemDll(const wchar_t* name);
 // Hooks IDXGISwapChain::Present/Present1 (shared vtable, patched in place) so pending
 // batches are flushed and the log summary is emitted once per frame.
-bool InstallDxgiPresentHook(IUnknown* deviceOrQueue, bool flipModel, void* existingSwapChain);
+void InstallDxgiPresentHook(void* swapChain);
 void OnPresent();       // before the real Present: flush pending batches, log
 void OnPostPresent();   // after the real Present returned: overlays (Special K, ReShade, RTSS ...) have drawn by now
 // Diagnostics: which module implements `addr`, and does its entry look like an inline detour? ("who else is hooking this?")
@@ -127,14 +121,10 @@ void LogModuleOf(const char* what, const void* addr);
 // ---- backend entry points (one per API) ---------------------------------------
 void* D3D9_Wrap(void* device);
 void* D3D11_Wrap(void* context);
-void* D3D12_Wrap(void* device, void* cmdList);
-void* D3D12_GetSig(void* device, int indexed);
 bool  D3D9_Control(void* p, bool destroy);   // returns true if `p` is one of ours
 bool  D3D11_Control(void* p, bool destroy);
-bool  D3D12_Control(void* p, bool destroy);
 void  D3D11_OnPresent();
 void  D3D11_OnPostPresent();
-void  D3D12_OnPresent();
 
 // ---------------------------------------------------------------------------
 // Per-object vtable cloning.
@@ -205,7 +195,7 @@ struct PmfFn<R (FB_MF_CC C::*)(A...)> { using type = R (FB_MF_CC*)(C*, A...); };
 
 // d3d9.h declares its methods through STDMETHOD(), which adds __declspec(nothrow) (COM_DECLSPEC_NOTHROW).
 // In C++17 the member-pointer type can then be noexcept, so it needs its own specialization
-// (the MIDL-generated D3D11/D3D12 headers don't have the attribute).
+// (the MIDL-generated D3D11 headers don't have the attribute).
 #if defined(__cpp_noexcept_function_type) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201703L)
 template <class R, class C, class... A>
 struct PmfFn<R (FB_MF_CC C::*)(A...) noexcept> { using type = R (FB_MF_CC*)(C*, A...); };

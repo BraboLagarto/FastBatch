@@ -1,6 +1,6 @@
 # FBGenDef.cmake
 #
-# Generates, for a proxy DLL (d3d9 / d3d11 / d3d12), from the export table of the REAL system DLL:
+# Generates, for a proxy DLL (d3d9 / d3d11), from the export table of the REAL system DLL:
 #   <build>/gen/<api>.def      every export keeps its NAME and ORDINAL
 #   <build>/gen/<api>_fwd.cpp  jump thunks for every export we do not implement ourselves
 #
@@ -9,7 +9,7 @@
 # placed in an executable section. A static initializer fills the table from the real DLL in System32
 # (by name, or by ordinal for unnamed exports). Registers and stack are untouched, so any signature works.
 #
-# (Linker-level forwarders to a full path -- "Name=C:\Windows\System32\d3d12.Name" -- are rejected by link.exe
+# (Linker-level forwarders to a full path -- "Name=C:\Windows\System32\d3d11.Name" -- are rejected by link.exe
 #  both in .def files and in /EXPORT, which is why thunks are used instead.)
 #
 # Needs dumpbin.exe (ships next to cl.exe). If anything fails the caller falls back to the static <api>.def.
@@ -34,14 +34,10 @@ function(fb_gen_def api out_def out_cpp)
         set(_impl Direct3DCreate9 Direct3DCreate9Ex D3DPERF_BeginEvent D3DPERF_EndEvent D3DPERF_SetMarker)
     elseif(api STREQUAL "d3d11")
         set(_impl D3D11CreateDevice D3D11CreateDeviceAndSwapChain)
-    elseif(api STREQUAL "d3d12")
-        set(_impl D3D12CreateDevice D3D12GetDebugInterface D3D12SerializeRootSignature
-                  D3D12SerializeVersionedRootSignature D3D12CreateRootSignatureDeserializer
-                  D3D12CreateVersionedRootSignatureDeserializer D3D12EnableExperimentalFeatures)
     else()
         return()
     endif()
-    set(_fb FB_WrapD3D9Device FB_WrapD3D11Context FB_WrapD3D12CmdList FB_Flush FB_Destroy FB_GetD3D12CommandSignature)
+    set(_fb FB_WrapD3D9Device FB_WrapD3D11Context FB_Flush FB_Destroy)
 
     # --- locate the real DLL (32-bit builds read SysWOW64) ---
     file(TO_CMAKE_PATH "$ENV{SystemRoot}" _win)

@@ -19,3 +19,13 @@ Both options cover whole-buffer `UpdateSubresource` and `Map(WRITE_DISCARD)` wri
 ## v0.3
 
 - The x64 DLLs no longer require AVX2. Configure with `-DFB_USE_AVX2=ON` to build with them.
+
+## v0.4
+
+### Removed
+
+- The Direct3D 12 backend (`d3d12.dll`), its `[D3D12]` settings and the `FB_WrapD3D12CmdList` and `FB_GetD3D12CommandSignature` exports. It merged next to nothing in the games it was tried on. Delete any FastBatch `d3d12.dll` left in a game folder. A `[D3D12]` section in an existing `FastBatch.ini` is ignored.
+
+### Changed
+
+- The `config:` lines in the log now name every switch and the value that was read.

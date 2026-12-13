@@ -1,4 +1,4 @@
-# FastBatch - builds d3d9.dll / d3d11.dll / d3d12.dll proxies for x86 AND x64.
+# FastBatch - builds d3d9.dll / d3d11.dll proxies for x86 AND x64.
 #
 #   cmake --preset vs2026            # configures x64 and (via ExternalProject) the x86 counterpart
 #   cmake --build --preset release   # builds both architectures
@@ -49,12 +49,11 @@ foreach(var CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_DEBUG CMAKE_CXX_FLAGS_RELEASE)
 endforeach()
 set(CMAKE_CXX_FLAGS_RELEASE "/DNDEBUG")        # optimisation flags are supplied explicitly below
 
-# ---- shared objects (compiled once per arch, linked into all three DLLs) --------------------
+# ---- shared objects (compiled once per arch, linked into both DLLs) --------------------
 add_library(fb_core OBJECT
     FastBatch.cpp
     FB_D3D9.cpp
     FB_D3D11.cpp
-    FB_D3D12.cpp
     FastBatch.h)
 
 set(FB_COMPILE_OPTIONS
@@ -65,13 +64,13 @@ target_compile_definitions(fb_core PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SEC
 target_compile_options(fb_core PRIVATE ${FB_COMPILE_OPTIONS})
 
 # ---- one DLL per proxied API --------------------------------------------------------------
-# Output: bin/<Config>/<arch>/<api>/<api>.dll  -> drop that DLL next to the game .exe
+# Output: bin/<Config>/<arch>/<api>.dll  -> drop that DLL next to the game .exe
 # Export tables are generated from the REAL system DLLs so every export keeps its name AND ordinal
-# (needed by executables that import d3d12/d3d11 functions by ordinal, e.g. Atelier Yumia).
+# (needed by executables that import d3d11 functions by ordinal, e.g. Atelier Yumia).
 option(FB_GENERATE_DEFS "Generate .def files from the real system DLLs (forward all other exports)" ON)
 include("${CMAKE_SOURCE_DIR}/cmake/FBGenDef.cmake")
 
-foreach(api d3d9 d3d11 d3d12)
+foreach(api d3d9 d3d11)
     set(_gen_def "")
     set(_gen_cpp "")
     if(FB_GENERATE_DEFS)
@@ -101,7 +100,7 @@ foreach(api d3d9 d3d11 d3d12)
 endforeach()
 
 # Convenience aggregate
-add_custom_target(fb_all DEPENDS fb_d3d9 fb_d3d11 fb_d3d12)
+add_custom_target(fb_all DEPENDS fb_d3d9 fb_d3d11)
 
 # ---- build the other architecture in the same invocation ---------------------------------------
 if(FB_BUILD_BOTH_ARCHS AND NOT FB_INNER_BUILD)

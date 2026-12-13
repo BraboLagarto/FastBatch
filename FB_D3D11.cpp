@@ -1096,7 +1096,7 @@ void TryDiscoverSwapChain(UINT n, ID3D11RenderTargetView* const* rtv) {
             IDXGISwapChain* sc = nullptr;
             if (SUCCEEDED(surf->GetParent(__uuidof(IDXGISwapChain), reinterpret_cast<void**>(&sc))) && sc) {
                 if (InterlockedExchange(&g_swapFound, 1) == 0) {
-                    InstallDxgiPresentHook(nullptr, false, sc);
+                    InstallDxgiPresentHook(sc);
                     LogText("swap chain discovered via back-buffer render target; Present hook installed (no dummy window)");
                 }
                 sc->Release();
@@ -1420,7 +1420,7 @@ void PostCreate(ID3D11Device* dev, ID3D11DeviceContext* ctx, IDXGISwapChain* sc)
     if (d) d->AddRef(); else if (imm) imm->GetDevice(&d);
     if (d) { HookDevice(d); d->Release(); }                  // deferred contexts created later come back hooked
     if (imm) { HookContext(imm); imm->Release(); }
-    if (sc) InstallDxgiPresentHook(nullptr, false, sc);      // swap chain handed to us by D3D11CreateDeviceAndSwapChain
+    if (sc) InstallDxgiPresentHook(sc);      // swap chain handed to us by D3D11CreateDeviceAndSwapChain
 }
 
 } // anonymous namespace
