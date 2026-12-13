@@ -82,8 +82,8 @@ foreach(api d3d9 d3d11 d3d12)
     set_target_properties(fb_${api} PROPERTIES
         OUTPUT_NAME            ${api}
         PDB_NAME               FastBatch${FB_DLL_SUFFIX}_${api}
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin/$<CONFIG>/${FB_ARCH}/${api}"
-        PDB_OUTPUT_DIRECTORY     "${CMAKE_SOURCE_DIR}/bin/$<CONFIG>/${FB_ARCH}/${api}"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin/$<CONFIG>/${FB_ARCH}"
+        PDB_OUTPUT_DIRECTORY     "${CMAKE_SOURCE_DIR}/bin/$<CONFIG>/${FB_ARCH}"
         ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib/${api}"      # import libs are not deliverables
         LINKER_LANGUAGE CXX)
     target_link_libraries(fb_${api} PRIVATE user32)

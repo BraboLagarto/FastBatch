@@ -89,7 +89,7 @@ To uninstall, delete the DLL, the `.ini` and the log. If the folder already cont
 
 ## Configuration
 
-`FastBatch.ini` lives next to the executable. `1` is on and `0` is off. It is read only at startup.
+`FastBatch.ini` lives next to the executable. `1` is on and `0` is off. It is read only at startup. Options added by a newer version are appended to an existing file with their defaults.
 
 | Section | Key | Default | Purpose |
 |---|---|---|---|
@@ -102,6 +102,8 @@ To uninstall, delete the DLL, the `.ini` and the log. If the folder already cont
 | `[D3D11]` | `InstanceRangeMerge` | 1 | Merge instance ranges when the vertex shader does not read `SV_InstanceID` |
 | `[D3D11]` | `ConstantBufferDedup` | 1 | Drop identical constant buffer rebinds |
 | `[D3D11]` | `ShaderResourceDedup` | 1 | Drop identical SRV rebinds |
+| `[D3D11]` | `SkipUnchangedConstants` | 0 | **Experimental.** Skip constant buffer uploads identical to the previous one |
+| `[D3D11]` | `UploadOnlyWhenUsed` | 0 | **Experimental.** Upload a constant buffer only when a draw or dispatch uses it |
 | `[D3D11]` | `Diagnostics` | 0 | Log what breaks batches and suggest a configuration |
 | `[D3D12]` | `DrawMerge` | 1 | Merge `DrawIndexedInstanced` calls |
 | `[D3D12]` | `BindDedup` | 1 | Drop rebinds of descriptor heaps, the compute root signature, root descriptor tables and root CBV/SRV/UAV views that repeat what is already bound |
@@ -131,9 +133,9 @@ The log is recreated on every run and capped at 256 KB (when it reaches the limi
 
 ## Diagnostics
 
-`Diagnostics=1` (under `[D3D11]` and/or `[D3D12]`) adds extra lines to the log, written about every five seconds. It only **counts**: it never changes what reaches the runtime, but it costs a little CPU, so turn it off again after reading the numbers.
+`Diagnostics=1` (under `[D3D11]` and/or `[D3D12]`) adds extra lines to the log, written about every five seconds. It only **counts**: it never changes the data or draws that reach the runtime (on D3D11, constant buffer `Map` calls go through a CPU copy so uploads can be compared), but it costs a little CPU, so turn it off again after reading the numbers.
 
-**D3D11** logs what ends batches and how redundant the binds are, then ends with `suggest` lines proposing a configuration. The suggestion comes from activity counts, not from an FPS measurement.
+**D3D11** logs what ends batches and how redundant the binds are, counts constant buffer uploads and how many were unchanged, then ends with `suggest` lines proposing a configuration. The suggestion comes from activity counts, not from an FPS measurement.
 
 **D3D12** logs, per window:
 
@@ -161,6 +163,8 @@ Queue statistics are only collected for queues created after the device was hook
 
 ## Limitations
 
+- `UploadOnlyWhenUsed` holds whole-buffer writes to constant buffers on the immediate context until a draw, dispatch, copy or command list may read them. It adds a memory copy per write and a check per draw, so it can cost more than it saves in a game that uses most of what it writes. It stops holding writes if `ID3D11Multithread` or an interface FastBatch does not intercept is requested.
+- `SkipUnchangedConstants` covers whole-buffer `UpdateSubresource` and `Map(WRITE_DISCARD)` of constant buffers up to 64 KB on the immediate context. It stops itself if the context hands out an interface FastBatch does not intercept. It costs a copy and a comparison per upload, so measure before keeping it on.
 - D3D9 devices created with `D3DCREATE_MULTITHREADED` are not hooked.
 - D3D11 contexts with `ID3D11Multithread` protection enabled do not batch calls.
 - D3D12 command lists successfully queried for newer interfaces (`ID3D12GraphicsCommandList1` and later) are passed through without optimization. This may cover many recent games.
