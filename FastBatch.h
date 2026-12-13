@@ -221,7 +221,10 @@ struct FlushThunk<Ctx, Slot, R (FB_MF_CC*)(C*, A...), Mode> {
         FlushFor(c, Slot);
         if constexpr (Mode == 1) { c->stats.incoming++; c->stats.submitted++; }
         auto fn = reinterpret_cast<R (STDMETHODCALLTYPE*)(C*, A...)>(c->origVt[Slot]);
-        if constexpr (Mode == 2) { fn(self, a...); c->InvalidateIA(); }
+        if constexpr (Mode == 2) {
+            static_assert(std::is_void<R>::value, "Mode 2 discards the return value: void methods only");
+            fn(self, a...); c->InvalidateIA();
+        }
         else { return fn(self, a...); }
     }
 };

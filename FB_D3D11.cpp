@@ -589,6 +589,9 @@ CbShadow* ShadowOf(ID3D11Resource* res, bool create) {
     D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
     res->GetType(&dim);
     if (dim != D3D11_RESOURCE_DIMENSION_BUFFER) return nullptr;
+    D3D11_BUFFER_DESC bd;              // much cheaper than GetPrivateData, and rules out vertex/index buffers
+    static_cast<ID3D11Buffer*>(res)->GetDesc(&bd);
+    if (bd.BindFlags != D3D11_BIND_CONSTANT_BUFFER || !bd.ByteWidth || bd.ByteWidth > kMaxShadowBytes) return nullptr;
 
     IUnknown* u = nullptr; UINT bytes = sizeof(u);
     if (SUCCEEDED(res->GetPrivateData(kCbShadowTag, &bytes, &u)) && u) {
@@ -596,9 +599,6 @@ CbShadow* ShadowOf(ID3D11Resource* res, bool create) {
         return static_cast<CbShadow*>(u);
     }
     if (!create) return nullptr;
-    D3D11_BUFFER_DESC bd;
-    static_cast<ID3D11Buffer*>(res)->GetDesc(&bd);
-    if (bd.BindFlags != D3D11_BIND_CONSTANT_BUFFER || !bd.ByteWidth || bd.ByteWidth > kMaxShadowBytes) return nullptr;
 
     CbShadow* s = new (std::nothrow) CbShadow();
     if (!s) return nullptr;
@@ -623,9 +623,13 @@ inline void StopTracking() { InterlockedExchange(&g_cbUnsafe, 1); }
 // A dirty shadow holds a reference on its buffer, so it can still be uploaded after the game releases its own.
 constexpr unsigned kStages = 6, kUseSlots = 14;      // VS HS DS GS PS CS
 constexpr unsigned kCsStage = 5;
+constexpr unsigned kSweepEvery = 60;                // Presents between sweeps for orphaned held writes
 struct Uploads {
     CbShadow* bound[kStages][kUseSlots] = {};
     uint16_t  mask[kStages] = {};
+    ID3D11Buffer* buffer[kStages][kUseSlots] = {};  // what `bound` was looked up from
+    uint8_t   recheck = 0;                          // bit per stage: a write or a new binding since its last scan
+    unsigned  presents = 0;
     std::vector<CbShadow*> dirty;
     void*     next[S_DiscardView1 + 1] = {};        // the hook (or original) each wrapper below forwards to
     bool      active = true;                        // false: stop holding writes back
@@ -649,6 +653,7 @@ void MarkDirty(D3D11Ctx* c, CbShadow* s) {
     if (s->dirty) { c->Count(D_Replaced); c->stats.droppedStates++; return; }
     s->res->AddRef();
     s->dirty = true; s->dirtyIndex = c->up->dirty.size();
+    c->up->recheck = (1u << kStages) - 1;           // it may be bound in any stage
     c->up->dirty.push_back(s);
 }
 
@@ -682,6 +687,8 @@ void PushBound(D3D11Ctx* c, unsigned first, unsigned last) {
     Uploads* u = c->up;
     if (!u || u->dirty.empty()) return;
     for (unsigned st = first; st <= last; ++st) {
+        if (!(u->recheck & (1u << st))) continue;   // nothing new since this stage was last scanned
+        u->recheck &= (uint8_t)~(1u << st);
         unsigned bits = u->mask[st];
         for (unsigned i = 0; bits; ++i, bits >>= 1)
             if ((bits & 1) && u->bound[st][i]->dirty) Push(c, u->bound[st][i]);
@@ -702,20 +709,30 @@ void Materialize(D3D11Ctx* c, ID3D11Resource* res) {
     if (c->up) if (CbShadow* s = ShadowOf(res, false)) Push(c, s);
 }
 
-void NoteBinding(Uploads* u, unsigned stage, UINT start, UINT num, ID3D11Buffer* const* pp) {
+void NoteBinding(Uploads* u, unsigned stage, UINT start, UINT num, ID3D11Buffer* const* pp, bool reread = false) {
     for (UINT i = 0; i < num && start + i < kUseSlots; ++i) {
         const UINT slot = start + i;
-        CbShadow* s = pp ? ShadowOf(pp[i], true) : nullptr;
+        ID3D11Buffer* b = pp ? pp[i] : nullptr;
+        if (!reread && u->buffer[stage][slot] == b) continue;       // same buffer: no lookup needed
+        u->buffer[stage][slot] = b;
+        u->recheck |= (uint8_t)(1u << stage);
+        CbShadow* s = b ? ShadowOf(b, true) : nullptr;
         u->bound[stage][slot] = s;
         if (s) u->mask[stage] |= (uint16_t)(1u << slot); else u->mask[stage] &= (uint16_t)~(1u << slot);
     }
 }
 
 // Reads the bindings back from the runtime (at hook time, after a state swap, after Present).
+void ForgetBindings(Uploads* u) {
+    memset(u->mask, 0, sizeof(u->mask));
+    memset(u->bound, 0, sizeof(u->bound));
+    memset(u->buffer, 0, sizeof(u->buffer));
+}
+
 void Requery(D3D11Ctx* c) {
     ID3D11DeviceContext* x = static_cast<ID3D11DeviceContext*>(c->self);
     ID3D11Buffer* b[kUseSlots];
-#define RQ(Stage, Idx) x->Stage##GetConstantBuffers(0, kUseSlots, b); NoteBinding(c->up, Idx, 0, kUseSlots, b); \
+#define RQ(Stage, Idx) x->Stage##GetConstantBuffers(0, kUseSlots, b); NoteBinding(c->up, Idx, 0, kUseSlots, b, true); \
     for (ID3D11Buffer* p : b) if (p) p->Release()
     RQ(VS, 0); RQ(HS, 1); RQ(DS, 2); RQ(GS, 3); RQ(PS, 4); RQ(CS, 5);
 #undef RQ
@@ -793,12 +810,12 @@ void STDMETHODCALLTYPE H_UseExecuteCommandList(ID3D11DeviceContext* self, ID3D11
     typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext*, ID3D11CommandList*, BOOL);
     CTX11(); PushAll(c);               // the list may read any buffer
     NEXT(S_ExecuteCommandList, self, cl, restore);
-    if (!restore) memset(c->up->mask, 0, sizeof(c->up->mask)), memset(c->up->bound, 0, sizeof(c->up->bound));
+    if (!restore) ForgetBindings(c->up);
 }
 void STDMETHODCALLTYPE H_UseClearState(ID3D11DeviceContext* self) {
     typedef void (STDMETHODCALLTYPE* Fn)(ID3D11DeviceContext*);
     CTX11(); NEXT(S_ClearState, self);
-    memset(c->up->mask, 0, sizeof(c->up->mask)); memset(c->up->bound, 0, sizeof(c->up->bound));
+    ForgetBindings(c->up);
     Sweep(c);
 }
 void STDMETHODCALLTYPE H_UseSwapState(ID3D11DeviceContext1* self, ID3DDeviceContextState* st, ID3DDeviceContextState** prev) {
@@ -1463,7 +1480,10 @@ void D3D11_OnPostPresent() {
         if (c->deferred || c->passthrough) return;
         c->ForgetSrv();                // a flip-model Present unbinds the back buffer, whatever Resync says
         if (g_cfg.d3d11Resync) c->InvalidateAll();
-        if (c->up) { Requery(c); Sweep(c); }   // overlays may have rebound; drop writes nobody can read any more
+        if (c->up) {
+            Requery(c);                                       // overlays may have rebound
+            if (++c->up->presents % kSweepEvery == 0) Sweep(c);   // drop writes nobody can read any more
+        }
         if (c->mtSeen) {               // multithread protection ON => the app may call us from several threads: step aside
             typedef HRESULT (STDMETHODCALLTYPE* QIFn2)(ID3D11DeviceContext*, REFIID, void**);
             ID3D11Multithread* mt = nullptr;
