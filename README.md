@@ -53,7 +53,7 @@ Direct draws are merged only for list topologies, not strips. A pending batch is
 - Windows
 - Visual Studio 2026 (MSVC) with the C++ workload and the Windows SDK
 - CMake 4.2 or later (needed for the `Visual Studio 18 2026` generator)
-- A CPU with **AVX2** for the x64 DLL, or SSE2 for the x86 DLL
+- A CPU with SSE2 (every x64 CPU has it). To build the x64 DLLs with AVX2 instead, configure with `-DFB_USE_AVX2=ON`
 
 ## Building
 
